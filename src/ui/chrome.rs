@@ -39,7 +39,7 @@ fn read_tools_content_width(app: &App) -> f32 {
     width += TOOL_GAP + SLIDER_LABEL_WIDTH + SLIDER_GAP + SLIDER_WIDTH;
 
     if app.view_mode == ViewMode::Reader {
-        width += 2.0 * (TOOL_GAP + TOOL_SIZE);
+        width += 5.0 * (TOOL_GAP + TOOL_SIZE);
     }
 
     width += TOOL_GAP + DIVIDER_WIDTH;
@@ -325,6 +325,31 @@ fn read_tools(app: &App) -> Element<'_, Message> {
                     "适合页面  Ctrl+2",
                     when_open(Message::Fit(Fit::Page)),
                     doc.is_some() && app.viewer.fit() == Fit::Page,
+                ))
+                .push(tool(
+                    app,
+                    ToolbarControl::Highlight,
+                    Icon::Highlighter,
+                    "高亮所选文字  Ctrl+Shift+H",
+                    app.can_highlight().then_some(Message::HighlightSelection),
+                    false,
+                ))
+                .push(tool(
+                    app,
+                    ToolbarControl::HighlightColor,
+                    Icon::ChevronDown,
+                    "高亮颜色",
+                    doc.is_some().then_some(Message::ToggleHighlightColor),
+                    app.highlight_open,
+                ))
+                .push(tool(
+                    app,
+                    ToolbarControl::RemoveHighlight,
+                    Icon::Delete,
+                    "清除所选高亮  Delete",
+                    app.can_remove_highlight()
+                        .then_some(Message::RemoveHighlight),
+                    false,
                 ));
         }
         ViewMode::Organizer => {

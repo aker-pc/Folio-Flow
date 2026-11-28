@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
-pub use text::{Anchor, Granularity, Link, PageText, Rect, Target};
+pub use text::{Anchor, Granularity, HighlightSpan, Link, PageText, Rect, Target};
 
 /// Edge length of a render tile in device pixels.
 ///
@@ -155,6 +155,11 @@ pub enum Event {
         total: u32,
     },
     Copied(String),
+    HighlightResolved {
+        doc: u64,
+        request: u64,
+        result: Result<Vec<HighlightSpan>, String>,
+    },
     /// The matches of one page. Pages arrive in the order they are searched,
     /// which starts from the page the search was asked from.
     Matches {
@@ -224,6 +229,14 @@ pub(crate) struct CopyRequest {
     pub granularity: Granularity,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HighlightRequest {
+    pub id: u64,
+    pub from: Anchor,
+    pub to: Anchor,
+    pub granularity: Granularity,
+}
+
 pub(crate) struct SearchRequest {
     pub id: u64,
     pub query: String,
@@ -278,6 +291,7 @@ pub(crate) struct Queue {
     pub doc: u64,
     pub wanted: Wanted,
     pub copy: Option<CopyRequest>,
+    pub highlight: Option<HighlightRequest>,
     pub search: Option<SearchRequest>,
     pub jobs: VecDeque<Job>,
     pub shutdown: bool,
@@ -343,6 +357,7 @@ impl Engine {
             queue.open = Some(Open { path, plan });
             queue.wanted = Wanted::default();
             queue.copy = None;
+            queue.highlight = None;
             queue.search = None;
             queue.edit = None;
             queue.import = None;
@@ -364,6 +379,18 @@ impl Engine {
     pub fn copy(&self, from: Anchor, to: Anchor, granularity: Granularity) {
         self.with_queue(|queue| {
             queue.copy = Some(CopyRequest {
+                from,
+                to,
+                granularity,
+            });
+        });
+    }
+
+    /// Resolves a selection into persistent page-space highlight geometry.
+    pub fn highlight(&self, id: u64, from: Anchor, to: Anchor, granularity: Granularity) {
+        self.with_queue(|queue| {
+            queue.highlight = Some(HighlightRequest {
+                id,
                 from,
                 to,
                 granularity,
@@ -539,6 +566,58 @@ pub(crate) mod tests {
                 _ => None,
             })
             .text(0..u32::MAX)
+    }
+
+    #[test]
+    fn resolves_single_page_cross_page_and_empty_highlights() {
+        let fixture = open_fixture();
+        fixture
+            .engine
+            .highlight(7, Anchor::start_of(0), Anchor::end_of(2), Granularity::Char);
+        let spans = fixture.wait(|event| match event {
+            Event::HighlightResolved {
+                doc,
+                request,
+                result,
+            } if doc == fixture.doc.id && request == 7 => Some(result.unwrap()),
+            _ => None,
+        });
+        assert_eq!(spans.len(), 3);
+        assert_eq!(
+            spans.iter().map(|span| span.page).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert!(
+            spans
+                .iter()
+                .all(|span| { !span.range.is_empty() && span.page < 3 && !span.rects.is_empty() })
+        );
+
+        fixture
+            .engine
+            .highlight(8, Anchor::start_of(1), Anchor::end_of(1), Granularity::Char);
+        let single = fixture.wait(|event| match event {
+            Event::HighlightResolved {
+                request: 8, result, ..
+            } => Some(result.unwrap()),
+            _ => None,
+        });
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].page, 1);
+
+        let empty = Anchor {
+            page: 0,
+            x: 10.0,
+            y: 10.0,
+        };
+        fixture.engine.highlight(9, empty, empty, Granularity::Char);
+        let none = fixture.wait(|event| match event {
+            Event::HighlightResolved {
+                request: 9, result, ..
+            } => Some(result.unwrap()),
+            _ => None,
+        });
+        assert!(none.is_empty());
     }
 
     #[test]

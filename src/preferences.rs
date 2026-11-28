@@ -1,12 +1,16 @@
 //! Per-user preferences, independent of the portable executable location.
 use std::{io, path::PathBuf};
 
-fn path() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|root| root.join("Folio Flow").join("theme.txt"))
+        .map(|root| root.join("Folio Flow"))
+}
+
+fn path() -> Option<PathBuf> {
+    config_dir().map(|root| root.join("theme.txt"))
 }
 
 pub fn load_light() -> bool {

@@ -283,6 +283,12 @@ pub fn rule(palette: Palette) -> container::Style {
     }
 }
 
+/// The wash under highlighted text. It sits on the paper, which is white in
+/// either theme, so the hue is all that changes.
+pub fn highlight(color: crate::highlights::Color, active: bool) -> Color {
+    rgba(color.rgb(), if active { 0.55 } else { 0.34 })
+}
+
 /// Tooltips, toasts and other floating surfaces.
 pub fn popover(palette: Palette) -> container::Style {
     container::Style {

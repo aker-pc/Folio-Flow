@@ -15,6 +15,7 @@ use iced::window;
 use iced::{Element, Point, Rectangle, Size, Subscription, Task, Vector};
 
 use crate::engine::{self, DocInfo, Engine, JobKind, Target, print};
+use crate::highlights;
 use crate::motion::{Motion, Tween};
 use crate::trace;
 use crate::ui::order::{EditHistory, EditState, PageOrder};
@@ -115,6 +116,9 @@ pub enum ToolbarControl {
     Zoom,
     FitWidth,
     FitPage,
+    Highlight,
+    HighlightColor,
+    RemoveHighlight,
     Grid,
     RotateLeft,
     RotateRight,
@@ -191,6 +195,8 @@ pub enum Message {
     ZoomTo(f32),
     ZoomReset,
     Fit(Fit),
+    HighlightSelection,
+    RemoveHighlight,
     Undo,
     Redo,
     Rotate(i8),
@@ -220,6 +226,8 @@ pub enum Message {
         path: Option<PathBuf>,
     },
     ToggleMore,
+    ToggleHighlightColor,
+    SetHighlightColor(highlights::Color),
     Export,
     Print,
     PrintOwner(isize),
@@ -454,6 +462,16 @@ impl Find {
     pub const FIELD: &'static str = "find";
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingHighlight {
+    id: u64,
+    doc: u64,
+    color: highlights::Color,
+    from: engine::Anchor,
+    to: engine::Anchor,
+    granularity: engine::Granularity,
+}
+
 pub struct App {
     engine: Engine,
     events: std::sync::mpsc::Receiver<engine::Event>,
@@ -461,6 +479,8 @@ pub struct App {
     /// [`Message::Engine`] is on its way.
     pending: Arc<AtomicBool>,
     pub viewer: Viewer,
+    highlight_store: Option<highlights::Store>,
+    pending_highlight: Option<PendingHighlight>,
     pub view_mode: ViewMode,
     pub(crate) window_size: Size,
     pub(crate) view_transition: Option<ui::transition::Transition>,
@@ -482,6 +502,8 @@ pub struct App {
     pub toast: Option<Toast>,
     pub opening: Option<PathBuf>,
     pub more_open: bool,
+    pub highlight_open: bool,
+    pub highlight_color: highlights::Color,
     pub external_drop: file_drop::State,
     pub dialog: Option<dialog::State>,
     pub dialog_motion: Tween,
@@ -557,6 +579,8 @@ impl App {
             events,
             pending,
             viewer: Viewer::default(),
+            highlight_store: None,
+            pending_highlight: None,
             view_mode: ViewMode::Reader,
             window_size: options.window_size.unwrap_or(WINDOW),
             view_transition: None,
@@ -581,6 +605,8 @@ impl App {
             toast: None,
             opening: None,
             more_open: false,
+            highlight_open: false,
+            highlight_color: highlights::Color::default(),
             external_drop: file_drop::State::default(),
             dialog: None,
             dialog_motion: Tween::new(0.0),
@@ -752,6 +778,8 @@ impl App {
         self.organizer_animating = false;
         self.last_wanted = None;
         self.more_open = false;
+        self.highlight_open = false;
+        self.pending_highlight = None;
         self.engine.open(path, Some(self.plan()));
     }
 
@@ -968,6 +996,186 @@ impl App {
 
     pub fn document_busy(&self) -> bool {
         self.document_busy
+    }
+
+    pub fn can_highlight(&self) -> bool {
+        self.view_mode == ViewMode::Reader
+            && self.opening.is_none()
+            && self.highlight_store.is_some()
+            && self.pending_highlight.is_none()
+            && !self.document_busy
+            && !self.edits.dirty()
+            && self.viewer.selection().is_some()
+    }
+
+    pub fn can_remove_highlight(&self) -> bool {
+        self.view_mode == ViewMode::Reader
+            && self.opening.is_none()
+            && self.highlight_store.is_some()
+            && !self.document_busy
+            && !self.edits.dirty()
+            && (self.viewer.selection_covers_highlight()
+                || self.viewer.active_highlight().is_some())
+    }
+
+    fn highlight_selection(&mut self) {
+        if !self.can_highlight() {
+            return;
+        }
+        let Some((from, to, granularity)) = self.viewer.selection() else {
+            return;
+        };
+        let Some(doc) = self.document().map(|doc| doc.id) else {
+            return;
+        };
+        let Some(id) = self
+            .highlight_store
+            .as_ref()
+            .map(highlights::Store::next_id)
+        else {
+            return;
+        };
+
+        self.pending_highlight = Some(PendingHighlight {
+            id,
+            doc,
+            color: self.highlight_color,
+            from,
+            to,
+            granularity,
+        });
+        self.engine.highlight(id, from, to, granularity);
+    }
+
+    fn remove_highlight(&mut self) {
+        if !self.can_remove_highlight() {
+            return;
+        }
+
+        let records = if self.viewer.selection().is_some() {
+            self.viewer.without_highlights_in_selection()
+        } else {
+            match self.viewer.without_active_highlight() {
+                Some(records) => records,
+                None => return,
+            }
+        };
+
+        if records == self.viewer.highlights() {
+            self.notify("所选内容没有高亮", Tone::Info);
+            return;
+        }
+
+        if self.commit_highlights(records) {
+            self.viewer.clear_selection();
+            self.notify("已清除高亮", Tone::Info);
+        }
+    }
+
+    fn commit_highlights(&mut self, records: Vec<highlights::Highlight>) -> bool {
+        let Some(store) = self.highlight_store.as_mut() else {
+            return false;
+        };
+
+        match store.commit(records.clone()) {
+            Ok(()) => {
+                self.viewer.set_highlights(records);
+                true
+            }
+            Err(error) => {
+                self.notify(format!("无法保存高亮。{error}"), Tone::Error);
+                false
+            }
+        }
+    }
+
+    fn load_highlights(&mut self, doc: &DocInfo) {
+        self.pending_highlight = None;
+        match highlights::Store::load(doc) {
+            Ok(store) => {
+                self.viewer.set_highlights(store.highlights().to_vec());
+                self.highlight_store = Some(store);
+            }
+            Err(error) => {
+                self.highlight_store = None;
+                self.viewer.set_highlights(Vec::new());
+                self.notify(format!("无法读取高亮。{error}"), Tone::Error);
+            }
+        }
+    }
+
+    fn reset_highlights_after_save(&mut self, doc: &DocInfo) {
+        self.pending_highlight = None;
+        let records = self.viewer.highlights().to_vec();
+
+        match highlights::Store::empty(doc) {
+            Ok(mut store) => {
+                let saved = if records.is_empty() {
+                    Ok(())
+                } else {
+                    store.commit(records.clone())
+                };
+                match saved {
+                    Ok(()) => {
+                        self.viewer.set_highlights(records);
+                        self.highlight_store = Some(store);
+                    }
+                    Err(error) => {
+                        self.highlight_store = None;
+                        self.notify(format!("无法保存高亮。{error}"), Tone::Error);
+                    }
+                }
+            }
+            Err(error) => {
+                self.highlight_store = None;
+                self.notify(format!("无法初始化高亮。{error}"), Tone::Error);
+            }
+        }
+    }
+
+    /// Carries highlights across a page edit: slots are remapped through the
+    /// page order, and rectangles turn with pages that were rotated.
+    fn remap_highlights(
+        &self,
+        records: Vec<highlights::Highlight>,
+        previous: &ui::order::EditState,
+    ) -> Vec<highlights::Highlight> {
+        let next = self.edits.current();
+        records
+            .into_iter()
+            .filter_map(|highlight| {
+                let spans: Vec<_> = highlight
+                    .spans
+                    .iter()
+                    .filter_map(|span| {
+                        let source = previous.order.source_at(span.page);
+                        let page = next.order.slot_of(source)?;
+                        let turns = (rotation(next, source) + 4 - rotation(previous, source)) % 4;
+                        let rects = if turns == 0 {
+                            span.rects.clone()
+                        } else {
+                            let size = self.viewer.size(span.page);
+                            span.rects
+                                .iter()
+                                .map(|rect| turned(*rect, size, turns))
+                                .collect()
+                        };
+
+                        Some(engine::HighlightSpan {
+                            page,
+                            range: span.range.clone(),
+                            rects,
+                        })
+                    })
+                    .collect();
+
+                (!spans.is_empty()).then_some(highlights::Highlight {
+                    id: highlight.id,
+                    color: highlight.color,
+                    spans,
+                })
+            })
+            .collect()
     }
 
     fn edit_slot(&self, source: u32) -> Option<u32> {
@@ -1514,6 +1722,8 @@ impl App {
                 Interaction::Clicked { at } => {
                     if let Some(target) = self.viewer.link_at(at).map(|link| link.target.clone()) {
                         self.follow(target);
+                    } else {
+                        self.viewer.select_highlight_at(at);
                     }
                 }
                 Interaction::ScrolledTo { fraction } => self.viewer.scroll_to_fraction(fraction),
@@ -1754,6 +1964,8 @@ impl App {
                 }
             }
             Message::ZoomReset => self.viewer.zoom_to(1.0, None),
+            Message::HighlightSelection => self.highlight_selection(),
+            Message::RemoveHighlight => self.remove_highlight(),
             Message::Fit(fit) => {
                 // Pressing the active mode again releases it.
                 let fit = if self.viewer.fit() == fit {
@@ -2125,7 +2337,22 @@ impl App {
             Message::ToggleMore => {
                 if self.document().is_some() {
                     self.more_open = !self.more_open;
+                    if self.more_open {
+                        self.highlight_open = false;
+                    }
                 }
+            }
+            Message::ToggleHighlightColor => {
+                if self.document().is_some() {
+                    self.highlight_open = !self.highlight_open;
+                    if self.highlight_open {
+                        self.more_open = false;
+                    }
+                }
+            }
+            Message::SetHighlightColor(color) => {
+                self.highlight_color = color;
+                self.highlight_open = false;
             }
             Message::Export => self.show_dialog(dialog::Kind::Export),
             Message::Print => {
@@ -2193,6 +2420,10 @@ impl App {
                 }
                 if self.more_open {
                     self.more_open = false;
+                    return Task::none();
+                }
+                if self.highlight_open {
+                    self.highlight_open = false;
                     return Task::none();
                 } else if self.find.open {
                     return self.close_find();
@@ -2360,7 +2591,13 @@ impl App {
                 trace::mark("opened received");
                 self.opening = None;
 
-                present(&mut self.viewer, &mut self.sidebar, &mut self.options, doc);
+                present(
+                    &mut self.viewer,
+                    &mut self.sidebar,
+                    &mut self.options,
+                    doc.clone(),
+                );
+                self.load_highlights(&doc);
                 self.order.reset(self.viewer.page_count());
                 self.edits.reset(self.viewer.page_count());
                 self.viewer_order.reset(self.viewer.page_count());
@@ -2425,6 +2662,8 @@ impl App {
                 let focus = self.pending_edit_focus.take();
                 let selection = std::mem::take(&mut self.pending_edit_selection);
                 let previous = self.pending_edit_previous.take().unwrap();
+                let highlights =
+                    self.remap_highlights(self.viewer.highlights().to_vec(), previous.current());
                 let offset = self.organizer.offset;
                 let invalidated: Vec<_> = previous
                     .current()
@@ -2444,6 +2683,11 @@ impl App {
                     &self.edits.current().order,
                     &invalidated,
                 );
+                self.viewer.set_highlights(highlights.clone());
+                if let Some(store) = self.highlight_store.as_mut() {
+                    store.remember(highlights);
+                }
+                self.pending_highlight = None;
                 self.sidebar.update_document(&doc);
                 self.order = self.edits.current().order.clone();
                 self.viewer_order = self.edits.current().order.clone();
@@ -2506,6 +2750,8 @@ impl App {
             engine::Event::Edited(_) | engine::Event::EditFailed { .. } => {}
             engine::Event::OpenFailed { path, error } => {
                 self.opening = None;
+                self.highlight_store = None;
+                self.pending_highlight = None;
 
                 let name = path
                     .file_name()
@@ -2563,6 +2809,39 @@ impl App {
                     progress: Some(done as f32 / total.max(1) as f32),
                 });
             }
+            engine::Event::HighlightResolved {
+                doc,
+                request,
+                result,
+            } if Some(doc) == current
+                && self
+                    .pending_highlight
+                    .is_some_and(|pending| pending.doc == doc && pending.id == request) =>
+            {
+                let pending = self.pending_highlight.take().unwrap();
+                match result {
+                    Ok(spans) if spans.is_empty() => {
+                        self.notify("所选内容没有可高亮的文本", Tone::Info);
+                    }
+                    Ok(spans) => {
+                        let mut records = self.viewer.highlights().to_vec();
+                        records.push(highlights::Highlight {
+                            id: request,
+                            color: pending.color,
+                            spans,
+                        });
+                        if self.commit_highlights(records) {
+                            let original = (pending.from, pending.to, pending.granularity);
+                            if self.viewer.selection() == Some(original) {
+                                self.viewer.clear_selection();
+                            }
+                            self.notify("已添加高亮", Tone::Info);
+                        }
+                    }
+                    Err(error) => self.notify(format!("无法添加高亮。{error}"), Tone::Error),
+                }
+            }
+            engine::Event::HighlightResolved { .. } => {}
             engine::Event::Copied(text) => {
                 if !text.is_empty() {
                     self.notify("已复制到剪贴板", Tone::Info);
@@ -2613,6 +2892,7 @@ impl App {
                     self.organizer.anchor = anchor.or_else(|| selected.first().copied());
                 }
                 self.document_busy = false;
+                self.reset_highlights_after_save(&info);
                 let name = path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -2765,6 +3045,7 @@ impl App {
             Key::Character("y") => Some(Message::Redo),
             Key::Character("r") if modifiers.shift() => Some(Message::Rotate(-1)),
             Key::Character("r") => Some(Message::Rotate(1)),
+            Key::Character("h") if modifiers.shift() => Some(Message::HighlightSelection),
             _ => None,
         }
     }
@@ -2812,6 +3093,13 @@ impl App {
             Key::Character("0") if command => self.viewer.zoom_to(1.0, None),
             Key::Character("1") if command => self.viewer.set_fit(Fit::Width),
             Key::Character("2") if command => self.viewer.set_fit(Fit::Page),
+            Key::Named(Named::Delete)
+                if !self.find.open
+                    && (self.viewer.selection_covers_highlight()
+                        || self.viewer.active_highlight().is_some()) =>
+            {
+                return self.handle(Message::RemoveHighlight);
+            }
             Key::Named(Named::ArrowDown) => self.viewer.scroll_by(0.0, 56.0),
             Key::Named(Named::ArrowUp) => self.viewer.scroll_by(0.0, -56.0),
             Key::Named(Named::ArrowRight) => self.viewer.scroll_by(56.0, 0.0),
@@ -2935,6 +3223,29 @@ fn rotation(state: &EditState, source: u32) -> u8 {
         .rotations()
         .find_map(|(page, turns)| (page == source).then_some(turns))
         .unwrap_or(0)
+}
+
+/// Turns a rectangle clockwise by `turns` quarter turns on a page of `size`.
+fn turned(rect: engine::Rect, size: engine::PageSize, turns: u8) -> engine::Rect {
+    let (x0, y0, x1, y1) = (rect.x0, rect.y0, rect.x1, rect.y1);
+    let (ax, ay, bx, by) = match turns {
+        1 => (size.height - y0, x0, size.height - y1, x1),
+        2 => (
+            size.width - x0,
+            size.height - y0,
+            size.width - x1,
+            size.height - y1,
+        ),
+        3 => (y0, size.width - x0, y1, size.width - x1),
+        _ => (x0, y0, x1, y1),
+    };
+
+    engine::Rect {
+        x0: ax.min(bx),
+        y0: ay.min(by),
+        x1: ax.max(bx),
+        y1: ay.max(by),
+    }
 }
 
 fn edit_changes(previous: &EditState, next: &EditState) -> (EditKind, Vec<(u32, Option<u32>, i8)>) {
@@ -3723,6 +4034,96 @@ mod tests {
     }
 
     #[test]
+    fn highlights_persist_without_touching_pdf_and_do_not_follow_page_edits() {
+        let root = std::env::temp_dir().join(format!("folio-highlight-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("source.pdf");
+        std::fs::copy(fixture_path(), &path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let stores = root.join("stores");
+        let (mut app, _) = App::boot(Options {
+            file: Some(path.clone()),
+            select_all: true,
+            sidebar: Some("hidden".into()),
+            ..Options::default()
+        });
+        settle(&mut app, |app| app.document().is_some());
+        let store = highlights::Store::load_at(stores.clone(), app.document().unwrap()).unwrap();
+        app.viewer.set_highlights(store.highlights().to_vec());
+        app.highlight_store = Some(store);
+
+        assert!(app.can_highlight());
+        let _ = app.handle(Message::HighlightSelection);
+        settle(&mut app, |app| {
+            app.pending_highlight.is_none() && app.viewer.highlights().len() == 1
+        });
+        assert!(app.viewer.selection().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let reopened = highlights::Store::load_at(stores.clone(), app.document().unwrap()).unwrap();
+        assert_eq!(reopened.highlights().len(), 1);
+        app.viewer.set_highlights(reopened.highlights().to_vec());
+        app.highlight_store = Some(reopened);
+        let span = &app.viewer.highlights()[0].spans[0];
+        let rect = span.rects[0];
+        let at = on_screen(
+            &app.viewer,
+            span.page,
+            (rect.x0 + rect.x1) * 0.5,
+            (rect.y0 + rect.y1) * 0.5,
+        );
+        assert!(app.viewer.select_highlight_at(at));
+        assert!(app.can_remove_highlight());
+        let _ = app.handle(Message::RemoveHighlight);
+        assert!(app.viewer.highlights().is_empty());
+        assert!(
+            highlights::Store::load_at(stores.clone(), app.document().unwrap())
+                .unwrap()
+                .highlights()
+                .is_empty()
+        );
+
+        app.viewer.select_all();
+        let _ = app.handle(Message::SetHighlightColor(highlights::Color::Blue));
+        assert_eq!(app.highlight_color, highlights::Color::Blue);
+        assert!(!app.highlight_open);
+        let _ = app.handle(Message::HighlightSelection);
+        let pending = app.pending_highlight.unwrap();
+        let _ = app.engine_event(engine::Event::HighlightResolved {
+            doc: pending.doc + 1,
+            request: pending.id,
+            result: Ok(Vec::new()),
+        });
+        let _ = app.engine_event(engine::Event::HighlightResolved {
+            doc: pending.doc,
+            request: pending.id + 1,
+            result: Ok(Vec::new()),
+        });
+        assert!(app.pending_highlight.is_some());
+        settle(&mut app, |app| {
+            app.pending_highlight.is_none() && app.viewer.highlights().len() == 1
+        });
+        assert_eq!(app.viewer.highlights()[0].color, highlights::Color::Blue);
+
+        let before = app.viewer.highlights()[0].spans[0].rects[0];
+        let opened = app.document().unwrap().id;
+        let _ = app.handle(Message::Rotate(1));
+        settle(&mut app, |app| {
+            !app.document_busy() && app.document().is_some_and(|doc| doc.id != opened)
+        });
+        assert_eq!(app.viewer.highlights().len(), 1);
+        assert_eq!(app.viewer.highlights()[0].spans.len(), 3);
+        assert_ne!(app.viewer.highlights()[0].spans[0].rects[0], before);
+        assert_eq!(app.highlight_store.as_ref().unwrap().highlights().len(), 1);
+        assert!(!app.can_highlight());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn switching_documents_offers_cancel_or_save_before_continuing() {
         let path = std::env::temp_dir().join(format!("folio-leave-{}.pdf", std::process::id()));
         std::fs::copy(fixture_path(), &path).unwrap();
@@ -3916,6 +4317,10 @@ mod tests {
         assert!(matches!(
             app.document_shortcut(&Key::Character("r".into()), command_shift),
             Some(Message::Rotate(-1))
+        ));
+        assert!(matches!(
+            app.document_shortcut(&Key::Character("h".into()), command_shift),
+            Some(Message::HighlightSelection)
         ));
     }
 

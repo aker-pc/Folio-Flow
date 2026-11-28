@@ -25,11 +25,12 @@ use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size
 use lru::LruCache;
 
 use crate::app::{EditAnimation, EditKind};
-use crate::engine::text::{self, Rect};
+use crate::engine::text::{self, HighlightSpan, Rect};
 use crate::engine::{
     Anchor, Bitmap, DocInfo, Granularity, Link, Match, PageSize, PageText, TILE, TileKey, Wanted,
     page_pixels,
 };
+use crate::highlights::Highlight;
 use crate::trace;
 use crate::ui::order::PageOrder;
 use crate::ui::theme::Palette;
@@ -66,6 +67,27 @@ const WHEEL_LINE: f32 = 56.0;
 /// How far the cursor may stray between press and release for the two to
 /// count as a click.
 const CLICK_SLACK: f32 = 4.0;
+/// Extra points around a highlight rectangle that still count as a hit.
+const HIGHLIGHT_SLOP: f32 = 2.0;
+
+/// The pieces of `range` that `cut` does not cover.
+fn subtract_range(
+    range: &std::ops::Range<u32>,
+    cut: &std::ops::Range<u32>,
+) -> Vec<std::ops::Range<u32>> {
+    if cut.is_empty() || cut.end <= range.start || cut.start >= range.end {
+        return vec![range.clone()];
+    }
+
+    let mut kept = Vec::new();
+    if range.start < cut.start {
+        kept.push(range.start..cut.start.min(range.end));
+    }
+    if cut.end < range.end {
+        kept.push(cut.end.max(range.start)..range.end);
+    }
+    kept
+}
 
 /// How close to the viewport's edges a search match may sit before the view
 /// moves to show it. The top allows for the find bar floating there.
@@ -142,6 +164,8 @@ pub struct Viewer {
     thumbnails: LruCache<u32, image::Handle>,
     texts: LruCache<u32, Arc<PageText>>,
     selection: Option<Selection>,
+    highlights: Vec<Highlight>,
+    active_highlight: Option<u64>,
     /// Search matches, in document order.
     matches: Vec<Match>,
     /// The match the reader is on.
@@ -183,6 +207,8 @@ impl Default for Viewer {
             thumbnails: LruCache::new(NonZeroUsize::new(THUMBNAIL_SPARE).unwrap()),
             texts: LruCache::new(NonZeroUsize::new(TEXT_CACHE).unwrap()),
             selection: None,
+            highlights: Vec::new(),
+            active_highlight: None,
             matches: Vec::new(),
             current: None,
             origin: Anchor::start_of(0),
@@ -213,6 +239,8 @@ impl Viewer {
         self.thumbnails.clear();
         self.texts.clear();
         self.selection = None;
+        self.highlights.clear();
+        self.active_highlight = None;
         self.clear_matches();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
@@ -355,7 +383,7 @@ impl Viewer {
         self.doc.as_ref().map_or(0, |doc| doc.pages.len() as u32)
     }
 
-    fn size(&self, page: u32) -> PageSize {
+    pub fn size(&self, page: u32) -> PageSize {
         self.doc
             .as_ref()
             .and_then(|doc| doc.pages.get(page as usize).copied())
@@ -530,6 +558,9 @@ impl Viewer {
             return;
         }
         let maximum = self.max_scroll();
+        // A mostly vertical wheel carries a little sideways noise on some
+        // devices; following it reads as the page shaking.
+        let dx = if dy.abs() >= dx.abs() * 4.0 { 0.0 } else { dx };
         let motion = self.wheel.get_or_insert(WheelMotion {
             target: (self.scroll_x, self.scroll_y),
             velocity: (0.0, 0.0),
@@ -549,6 +580,14 @@ impl Viewer {
                 maximum.1,
             ),
         ] {
+            // Nothing to reveal sideways: leave the page where it is rather
+            // than springing against an edge that does not exist.
+            if max <= 0.0 {
+                *target = 0.0;
+                *velocity = 0.0;
+                continue;
+            }
+
             let requested = *target + delta;
             *target = requested.clamp(0.0, max);
             // Resist repeated boundary input instead of accumulating unlimited travel.
@@ -614,6 +653,10 @@ impl Viewer {
         if !active {
             self.wheel = None;
         }
+
+        // Sideways movement has no edge to bounce off; keep it over the page.
+        let max_x = self.max_scroll().0;
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
     }
 
     /// Scrolls by a fraction of the viewport height.
@@ -1219,6 +1262,131 @@ impl Viewer {
         self.texts.put(page, text);
     }
 
+    // --- Highlights -------------------------------------------------------
+
+    pub fn highlights(&self) -> &[Highlight] {
+        &self.highlights
+    }
+
+    pub fn set_highlights(&mut self, highlights: Vec<Highlight>) {
+        self.highlights = highlights;
+        self.active_highlight = None;
+    }
+
+    pub fn active_highlight(&self) -> Option<u64> {
+        self.active_highlight
+    }
+
+    pub fn without_active_highlight(&self) -> Option<Vec<Highlight>> {
+        let active = self.active_highlight?;
+        Some(
+            self.highlights
+                .iter()
+                .filter(|highlight| highlight.id != active)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Whether the current selection touches pages that carry a highlight.
+    pub fn selection_covers_highlight(&self) -> bool {
+        let Some((from, to, _)) = self.selection() else {
+            return false;
+        };
+
+        self.highlights.iter().any(|highlight| {
+            highlight
+                .spans
+                .iter()
+                .any(|span| span.page >= from.page && span.page <= to.page)
+        })
+    }
+
+    /// Highlights with the current selection's coverage cut out of them;
+    /// the rest of each highlight stays.
+    pub fn without_highlights_in_selection(&self) -> Vec<Highlight> {
+        let Some((from, to, granularity)) = self.selection() else {
+            return self.highlights.clone();
+        };
+
+        self.highlights
+            .iter()
+            .filter_map(|highlight| {
+                let spans: Vec<_> = highlight
+                    .spans
+                    .iter()
+                    .flat_map(|span| {
+                        if span.page < from.page || span.page > to.page {
+                            return vec![span.clone()];
+                        }
+                        let Some(text) = self.texts.peek(&span.page) else {
+                            return vec![span.clone()];
+                        };
+
+                        let cut = text::selected_range(text, span.page, &from, &to, granularity);
+                        subtract_range(&span.range, &cut)
+                            .into_iter()
+                            .filter_map(|range| {
+                                let rects = text.rects(range.clone());
+                                (!rects.is_empty()).then_some(HighlightSpan {
+                                    page: span.page,
+                                    range,
+                                    rects,
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                (!spans.is_empty()).then_some(Highlight {
+                    id: highlight.id,
+                    color: highlight.color,
+                    spans,
+                })
+            })
+            .collect()
+    }
+
+    pub fn select_highlight_at(&mut self, point: Point) -> bool {
+        self.active_highlight = self.highlight_at(point);
+        self.active_highlight.is_some()
+    }
+
+    /// The topmost highlight under `point`, allowing for the gap between
+    /// highlighted lines so that clicking one is not a game of precision.
+    fn highlight_at(&self, point: Point) -> Option<u64> {
+        let anchor = self.locate(point)?;
+
+        self.highlights.iter().rev().find_map(|highlight| {
+            highlight
+                .spans
+                .iter()
+                .filter(|span| span.page == anchor.page)
+                .any(|span| {
+                    span.rects.iter().any(|rect| {
+                        anchor.x >= rect.x0 - HIGHLIGHT_SLOP
+                            && anchor.x <= rect.x1 + HIGHLIGHT_SLOP
+                            && anchor.y >= rect.y0 - HIGHLIGHT_SLOP
+                            && anchor.y <= rect.y1 + HIGHLIGHT_SLOP
+                    })
+                })
+                .then_some(highlight.id)
+        })
+    }
+
+    fn highlights_on(
+        &self,
+        page: u32,
+    ) -> impl Iterator<Item = (u64, crate::highlights::Color, &HighlightSpan)> {
+        self.highlights.iter().flat_map(move |highlight| {
+            highlight
+                .spans
+                .iter()
+                .filter(move |span| span.page == page)
+                .map(move |span| (highlight.id, highlight.color, span))
+        })
+    }
+
     // --- Selection --------------------------------------------------------
 
     /// Converts a viewport position to the nearest position on a page.
@@ -1264,6 +1432,9 @@ impl Viewer {
 
     pub fn press(&mut self, point: Point, granularity: Granularity, extend: bool) {
         self.stop_scroll();
+        // Pressing a highlight selects it at once, so a slightly moving
+        // click still picks the right one.
+        self.active_highlight = self.highlight_at(point);
         let Some(anchor) = self.locate(point) else {
             return;
         };
@@ -1283,6 +1454,9 @@ impl Viewer {
     }
 
     pub fn drag(&mut self, point: Point) {
+        // Dragging selects text, so it is no longer a click on a highlight.
+        self.active_highlight = None;
+
         // Dragging past the edge scrolls the view along.
         if point.y < 0.0 {
             self.scroll_by(0.0, point.y.max(-60.0));
@@ -1298,6 +1472,7 @@ impl Viewer {
     }
 
     pub fn select_all(&mut self) {
+        self.active_highlight = None;
         if self.page_count() > 0 {
             self.selection = Some(Selection {
                 anchor: Anchor::start_of(0),
@@ -2056,6 +2231,24 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
                 let size = viewer.size(page);
                 let (sx, sy) = (rect.width / size.width, rect.height / size.height);
 
+                for (id, color, saved) in viewer.highlights_on(page) {
+                    for highlight in &saved.rects {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle {
+                                    x: rect.x + highlight.x0 * sx,
+                                    y: rect.y + highlight.y0 * sy,
+                                    width: highlight.width() * sx,
+                                    height: highlight.height() * sy,
+                                },
+                                border: border::rounded(2.0),
+                                ..Quad::default()
+                            },
+                            crate::ui::theme::highlight(color, viewer.active_highlight == Some(id)),
+                        );
+                    }
+                }
+
                 let (first, matches) = viewer.matches_on(page);
 
                 for (index, found) in matches.iter().enumerate() {
@@ -2433,6 +2626,31 @@ pub(crate) mod tests {
         assert!(v.scroll_y > end);
         v.scroll_to_fraction(0.5);
         assert!(!v.scrolling());
+    }
+
+    #[test]
+    fn a_page_that_fits_does_not_shake_sideways_with_a_vertical_wheel() {
+        let mut v = viewer(3);
+        v.go_to_start();
+        assert_eq!(v.max_scroll().0, 0.0);
+
+        // Some wheels report a little sideways travel with a vertical turn.
+        v.wheel_by(-3.0, 120.0);
+        let start = v.wheel.as_ref().unwrap().last;
+        for i in 1..40 {
+            v.advance_scroll(start + std::time::Duration::from_millis(i * 16));
+            assert_eq!(v.scroll_x, 0.0);
+        }
+        assert!(v.scroll_y > 0.0);
+
+        // A deliberate sideways gesture still pans once there is room.
+        v.zoom_to(2.0, None);
+        assert!(v.max_scroll().0 > 0.0);
+        let before = v.scroll_x;
+        v.wheel_by(-120.0, 0.0);
+        let start = v.wheel.as_ref().unwrap().last;
+        v.advance_scroll(start + std::time::Duration::from_millis(16));
+        assert!(v.scroll_x < before);
     }
 
     #[test]
@@ -2852,6 +3070,95 @@ pub(crate) mod tests {
 
         viewer.clear_selection();
         assert_eq!(viewer.selection(), None);
+    }
+
+    #[test]
+    fn clicking_selects_a_highlight_and_removal_targets_only_it() {
+        let mut viewer = viewer(1);
+        let span = |x0| HighlightSpan {
+            page: 0,
+            range: 0..2,
+            rects: vec![Rect {
+                x0,
+                y0: 100.0,
+                x1: x0 + 50.0,
+                y1: 112.0,
+            }],
+        };
+        viewer.set_highlights(vec![
+            Highlight {
+                id: 7,
+                color: Default::default(),
+                spans: vec![span(100.0)],
+            },
+            Highlight {
+                id: 8,
+                color: Default::default(),
+                spans: vec![span(200.0)],
+            },
+        ]);
+
+        let at = on_screen(&viewer, 0, 120.0, 106.0);
+        assert!(viewer.select_highlight_at(at));
+        assert_eq!(viewer.active_highlight(), Some(7));
+        let remaining = viewer.without_active_highlight().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 8);
+
+        viewer.press(at, Granularity::Char, false);
+        assert_eq!(viewer.active_highlight(), Some(7));
+
+        // Just outside the rectangle still counts, so a highlight is easy to
+        // pick up; pressing elsewhere lets it go.
+        viewer.press(on_screen(&viewer, 0, 120.0, 99.0), Granularity::Char, false);
+        assert_eq!(viewer.active_highlight(), Some(7));
+        let elsewhere = on_screen(&viewer, 0, 500.0, 400.0);
+        viewer.press(elsewhere, Granularity::Char, false);
+        assert_eq!(viewer.active_highlight(), None);
+        assert!(!viewer.select_highlight_at(elsewhere));
+
+        viewer.set_highlights(remaining);
+        assert!(viewer.select_highlight_at(on_screen(&viewer, 0, 220.0, 106.0)));
+        viewer.set_highlights(Vec::new());
+        assert_eq!(viewer.active_highlight(), None);
+    }
+
+    #[test]
+    fn clearing_a_selection_cuts_only_the_highlight_it_covers() {
+        let mut viewer = viewer(1);
+        viewer.insert_text(0, hello());
+        let text = hello();
+        viewer.set_highlights(vec![Highlight {
+            id: 1,
+            color: Default::default(),
+            spans: vec![HighlightSpan {
+                page: 0,
+                range: 0..5,
+                rects: text.rects(0..5),
+            }],
+        }]);
+
+        // Select "ell" in the middle of the highlighted word.
+        viewer.press(
+            on_screen(&viewer, 0, 111.0, 106.0),
+            Granularity::Char,
+            false,
+        );
+        viewer.drag(on_screen(&viewer, 0, 139.0, 106.0));
+
+        let records = viewer.without_highlights_in_selection();
+        assert_eq!(records.len(), 1);
+        let spans = &records[0].spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].range, 0..1);
+        assert_eq!(spans[1].range, 4..5);
+        assert_eq!(spans[0].rects, text.rects(0..1));
+        assert_eq!(spans[1].rects, text.rects(4..5));
+
+        // Without a selection the records are left exactly as they are.
+        viewer.clear_selection();
+        let unchanged = viewer.without_highlights_in_selection();
+        assert_eq!(unchanged[0].spans[0].range, 0..5);
     }
 
     #[test]

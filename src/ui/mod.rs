@@ -189,6 +189,21 @@ fn view_at<'a>(app: &'a App, size: Size) -> Element<'a, Message> {
         );
     }
 
+    if app.highlight_open && !app.immersive {
+        layers =
+            layers.push(mouse_area(space().width(Fill).height(Fill)).on_press(Message::Escape));
+        layers = layers.push(
+            container(highlight_palette(app))
+                .width(Fill)
+                .height(Fill)
+                .align_x(Center)
+                .padding(Padding {
+                    top: theme::EDGE + theme::CHROME_HEIGHT + 8.0,
+                    ..Padding::ZERO
+                }),
+        );
+    }
+
     let find_progress = app.motion.find.value.clamp(0.0, 1.0);
     if !app.immersive && (app.find.open || find_progress > 0.001) && app.viewer.document().is_some()
     {
@@ -321,6 +336,54 @@ fn more_menu(app: &App) -> Element<'_, Message> {
         .width(220),
     )
     .padding(6)
+    .style(move |_| theme::popover(palette))
+    .into()
+}
+
+fn highlight_palette(app: &App) -> Element<'_, Message> {
+    let palette = app.palette;
+    let mut swatches = row![].spacing(4);
+
+    for color in crate::highlights::Color::ALL {
+        let selected = app.highlight_color == color;
+        swatches = swatches.push(
+            tooltip(
+                button(
+                    container(space().width(24).height(24)).style(move |_| container::Style {
+                        background: Some(theme::highlight(color, true).into()),
+                        border: iced::Border {
+                            color: if selected {
+                                palette.text
+                            } else {
+                                palette.border
+                            },
+                            width: if selected { 2.0 } else { 1.0 },
+                            radius: border::radius(6.0),
+                        },
+                        ..container::Style::default()
+                    }),
+                )
+                .padding(4)
+                .on_press(Message::SetHighlightColor(color))
+                .style(move |_, status| theme::ghost_button(palette, status, false)),
+                hint(palette, color.label()),
+                tooltip::Position::Bottom,
+            )
+            .gap(6)
+            .delay(Duration::from_millis(300)),
+        );
+    }
+
+    container(
+        column![
+            text("高亮颜色")
+                .size(theme::TEXT_SMALL)
+                .color(palette.muted),
+            swatches,
+        ]
+        .spacing(8),
+    )
+    .padding(10)
     .style(move |_| theme::popover(palette))
     .into()
 }

@@ -6,8 +6,10 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 /// A rectangle in page space: points, origin at the top-left, y pointing down.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Rect {
     pub x0: f32,
     pub y0: f32,
@@ -81,6 +83,14 @@ pub struct Anchor {
     pub page: u32,
     pub x: f32,
     pub y: f32,
+}
+
+/// The part of a saved highlight that lies on one page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HighlightSpan {
+    pub page: u32,
+    pub range: Range<u32>,
+    pub rects: Vec<Rect>,
 }
 
 impl Anchor {

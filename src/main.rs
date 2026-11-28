@@ -5,6 +5,7 @@ mod app;
 mod bench;
 mod engine;
 mod graphics;
+mod highlights;
 mod motion;
 mod preferences;
 mod trace;

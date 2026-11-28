@@ -54,6 +54,7 @@ icons! {
     DoublePage => "book-open",
     Close => "x",
     Search => "search",
+    Highlighter => "highlighter",
     ChevronUp => "chevron-up",
     Organizer => "layout-grid",
     Undo => "undo-2",

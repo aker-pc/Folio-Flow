@@ -12,9 +12,9 @@ use crate::trace;
 use super::table::Rule;
 use super::text::{self, Glyph, LINK_LIMIT, Rect, URI_LIMIT};
 use super::{
-    Bitmap, CopyRequest, DocInfo, EditRequest, Event, ImportRequest, Job, JobKind, Link,
-    MATCH_LIMIT, Match, Open, OutlineItem, PageSize, PageText, SearchRequest, Shared,
-    THUMBNAIL_WIDTH, TILE, Target, TileKey, Wanted, markdown, page_pixels, print, raster,
+    Bitmap, CopyRequest, DocInfo, EditRequest, Event, HighlightRequest, ImportRequest, Job,
+    JobKind, Link, MATCH_LIMIT, Match, Open, OutlineItem, PageSize, PageText, SearchRequest,
+    Shared, THUMBNAIL_WIDTH, TILE, Target, TileKey, Wanted, markdown, page_pixels, print, raster,
 };
 
 type Emit = Box<dyn Fn(Event) + Send>;
@@ -136,6 +136,7 @@ pub(crate) fn run(shared: Arc<Shared>, emit: Emit) {
             sent: VecDeque::new(),
             tiles_sent: 0,
             copy: None,
+            highlight: None,
             search: None,
             job: None,
         };
@@ -200,6 +201,7 @@ fn next_open(shared: &Shared) -> Option<Open> {
         // Nothing is open, so nothing else in the queue can be served.
         queue.wanted = Wanted::default();
         queue.copy = None;
+        queue.highlight = None;
         queue.search = None;
         queue.edit = None;
         queue.import = None;
@@ -304,6 +306,8 @@ enum Task {
     Thumbnail(u32),
     Copy(CopyRequest),
     CopyStep,
+    Highlight(HighlightRequest),
+    HighlightStep,
     Search(SearchRequest),
     SearchStep,
     Edit(EditRequest),
@@ -316,6 +320,12 @@ struct Copy {
     request: CopyRequest,
     page: u32,
     out: String,
+}
+
+struct Highlight {
+    request: HighlightRequest,
+    page: u32,
+    spans: Vec<text::HighlightSpan>,
 }
 
 struct Search {
@@ -403,6 +413,7 @@ struct Session<'s, 'p> {
     sent: VecDeque<(TileKey, u64)>,
     tiles_sent: u64,
     copy: Option<Copy>,
+    highlight: Option<Highlight>,
     search: Option<Search>,
     job: Option<Active<'p>>,
 }
@@ -444,6 +455,14 @@ impl<'p> Session<'_, 'p> {
 
                     if self.copy.is_some() {
                         break Task::CopyStep;
+                    }
+
+                    if let Some(request) = queue.highlight.take() {
+                        break Task::Highlight(request);
+                    }
+
+                    if self.highlight.is_some() {
+                        break Task::HighlightStep;
                     }
 
                     // So is a search: its results show as the query is typed.
@@ -500,6 +519,14 @@ impl<'p> Session<'_, 'p> {
                     });
                 }
                 Task::CopyStep => self.copy_step(),
+                Task::Highlight(request) => {
+                    self.highlight = Some(Highlight {
+                        page: request.from.page,
+                        request,
+                        spans: Vec::new(),
+                    });
+                }
+                Task::HighlightStep => self.highlight_step(),
                 Task::Search(request) => {
                     let last = (self.info.pages.len() as u32).saturating_sub(1);
 
@@ -821,6 +848,7 @@ impl<'p> Session<'_, 'p> {
                 self.parsed = 0;
                 self.sent.clear();
                 self.copy = None;
+                self.highlight = None;
                 self.search = None;
                 self.haystacks = (0..info.pages.len()).map(|_| None).collect();
                 self.info = Arc::new(info);
@@ -1177,6 +1205,54 @@ impl<'p> Session<'_, 'p> {
 
         copy.page += 1;
         self.copy = Some(copy);
+    }
+
+    /// Resolves one page of a highlight, keeping the operation atomic to the UI.
+    fn highlight_step(&mut self) {
+        let Some(mut highlight) = self.highlight.take() else {
+            return;
+        };
+
+        let HighlightRequest {
+            id,
+            from,
+            to,
+            granularity,
+        } = highlight.request;
+        let last = (self.info.pages.len() as u32).saturating_sub(1);
+
+        if highlight.page > to.page.min(last) || self.info.pages.is_empty() {
+            (self.emit)(Event::HighlightResolved {
+                doc: self.info.id,
+                request: id,
+                result: Ok(highlight.spans),
+            });
+            return;
+        }
+
+        let page = highlight.page;
+        let Some(page_text) = self
+            .with_passing_page(page, |page| extract(page, false))
+            .flatten()
+        else {
+            (self.emit)(Event::HighlightResolved {
+                doc: self.info.id,
+                request: id,
+                result: Err(format!("无法提取第 {} 页的文本", page + 1)),
+            });
+            return;
+        };
+
+        let range = text::selected_range(&page_text, page, &from, &to, granularity);
+        let rects = page_text.rects(range.clone());
+        if !range.is_empty() && !rects.is_empty() {
+            highlight
+                .spans
+                .push(text::HighlightSpan { page, range, rects });
+        }
+
+        highlight.page += 1;
+        self.highlight = Some(highlight);
     }
 
     /// Searches on: past the pages known not to hold the query, which cost
@@ -2170,6 +2246,7 @@ mod tests {
             sent: VecDeque::new(),
             tiles_sent: 0,
             copy: None,
+            highlight: None,
             search: None,
             job: None,
         };
