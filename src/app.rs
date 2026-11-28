@@ -196,6 +196,7 @@ pub enum Message {
     ZoomReset,
     Fit(Fit),
     HighlightSelection,
+    HighlightWith(highlights::Color),
     RemoveHighlight,
     Undo,
     Redo,
@@ -481,6 +482,8 @@ pub struct App {
     pub viewer: Viewer,
     highlight_store: Option<highlights::Store>,
     pending_highlight: Option<PendingHighlight>,
+    /// States to go back to when undoing highlight edits, newest last.
+    highlight_history: Vec<Vec<highlights::Highlight>>,
     pub view_mode: ViewMode,
     pub(crate) window_size: Size,
     pub(crate) view_transition: Option<ui::transition::Transition>,
@@ -581,6 +584,7 @@ impl App {
             viewer: Viewer::default(),
             highlight_store: None,
             pending_highlight: None,
+            highlight_history: Vec::new(),
             view_mode: ViewMode::Reader,
             window_size: options.window_size.unwrap_or(WINDOW),
             view_transition: None,
@@ -1047,6 +1051,21 @@ impl App {
         self.engine.highlight(id, from, to, granularity);
     }
 
+    /// `Alt` and a digit pick a colour and highlight the selection with it.
+    fn highlight_shortcut(&self, key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+        if !modifiers.alt() || modifiers.command() || modifiers.shift() {
+            return None;
+        }
+
+        let Key::Character(text) = key else {
+            return None;
+        };
+        let number = text.chars().next()?.to_digit(10)?;
+        let color = *highlights::Color::ALL.get(number.checked_sub(1)? as usize)?;
+
+        Some(Message::HighlightWith(color))
+    }
+
     fn remove_highlight(&mut self) {
         if !self.can_remove_highlight() {
             return;
@@ -1066,7 +1085,9 @@ impl App {
             return;
         }
 
+        let before = self.viewer.highlights().to_vec();
         if self.commit_highlights(records) {
+            self.remember_highlight_step(before);
             self.viewer.clear_selection();
             self.notify("已清除高亮", Tone::Info);
         }
@@ -1091,6 +1112,7 @@ impl App {
 
     fn load_highlights(&mut self, doc: &DocInfo) {
         self.pending_highlight = None;
+        self.highlight_history.clear();
         match highlights::Store::load(doc) {
             Ok(store) => {
                 self.viewer.set_highlights(store.highlights().to_vec());
@@ -1131,6 +1153,18 @@ impl App {
                 self.notify(format!("无法初始化高亮。{error}"), Tone::Error);
             }
         }
+    }
+
+    pub fn can_undo_highlight(&self) -> bool {
+        !self.highlight_history.is_empty() && self.highlight_store.is_some()
+    }
+
+    fn remember_highlight_step(&mut self, before: Vec<highlights::Highlight>) {
+        const LIMIT: usize = 64;
+        if self.highlight_history.len() >= LIMIT {
+            self.highlight_history.remove(0);
+        }
+        self.highlight_history.push(before);
     }
 
     /// Carries highlights across a page edit: slots are remapped through the
@@ -1313,6 +1347,14 @@ impl App {
 
     fn undo_edit(&mut self) {
         if self.document_busy || self.opening.is_some() {
+            return;
+        }
+        if self.view_mode == ViewMode::Reader && self.can_undo_highlight() {
+            let records = self.highlight_history.last().cloned().unwrap();
+            if self.commit_highlights(records) {
+                self.highlight_history.pop();
+                self.notify("已撤销高亮", Tone::Info);
+            }
             return;
         }
         let previous = self.edits.clone();
@@ -1965,6 +2007,13 @@ impl App {
             }
             Message::ZoomReset => self.viewer.zoom_to(1.0, None),
             Message::HighlightSelection => self.highlight_selection(),
+            Message::HighlightWith(color) => {
+                if self.can_highlight() {
+                    self.highlight_color = color;
+                    self.highlight_open = false;
+                    self.highlight_selection();
+                }
+            }
             Message::RemoveHighlight => self.remove_highlight(),
             Message::Fit(fit) => {
                 // Pressing the active mode again releases it.
@@ -2688,6 +2737,7 @@ impl App {
                     store.remember(highlights);
                 }
                 self.pending_highlight = None;
+                self.highlight_history.clear();
                 self.sidebar.update_document(&doc);
                 self.order = self.edits.current().order.clone();
                 self.viewer_order = self.edits.current().order.clone();
@@ -2752,6 +2802,7 @@ impl App {
                 self.opening = None;
                 self.highlight_store = None;
                 self.pending_highlight = None;
+                self.highlight_history.clear();
 
                 let name = path
                     .file_name()
@@ -2824,13 +2875,15 @@ impl App {
                         self.notify("所选内容没有可高亮的文本", Tone::Info);
                     }
                     Ok(spans) => {
-                        let mut records = self.viewer.highlights().to_vec();
+                        let before = self.viewer.highlights().to_vec();
+                        let mut records = before.clone();
                         records.push(highlights::Highlight {
                             id: request,
                             color: pending.color,
                             spans,
                         });
                         if self.commit_highlights(records) {
+                            self.remember_highlight_step(before);
                             let original = (pending.from, pending.to, pending.granularity);
                             if self.viewer.selection() == Some(original) {
                                 self.viewer.clear_selection();
@@ -3059,6 +3112,9 @@ impl App {
             };
         }
         if let Some(message) = self.document_shortcut(&key, modifiers) {
+            return self.handle(message);
+        }
+        if let Some(message) = self.highlight_shortcut(&key, modifiers) {
             return self.handle(message);
         }
 
@@ -4085,10 +4141,9 @@ mod tests {
         );
 
         app.viewer.select_all();
-        let _ = app.handle(Message::SetHighlightColor(highlights::Color::Blue));
+        let _ = app.handle(Message::HighlightWith(highlights::Color::Blue));
         assert_eq!(app.highlight_color, highlights::Color::Blue);
         assert!(!app.highlight_open);
-        let _ = app.handle(Message::HighlightSelection);
         let pending = app.pending_highlight.unwrap();
         let _ = app.engine_event(engine::Event::HighlightResolved {
             doc: pending.doc + 1,
@@ -4286,6 +4341,110 @@ mod tests {
         let _ = app.handle(Message::Animate(end));
         assert!(app.dialog.is_none());
         assert!(!app.dialog_motion.is_active(end));
+    }
+
+    #[test]
+    fn alt_digits_choose_a_highlight_colour() {
+        let (app, _) = App::boot(Options::default());
+        let alt = keyboard::Modifiers::ALT;
+
+        for (index, color) in highlights::Color::ALL.into_iter().enumerate() {
+            let key = Key::Character((index + 1).to_string().into());
+            assert!(matches!(
+                app.highlight_shortcut(&key, alt),
+                Some(Message::HighlightWith(picked)) if picked == color
+            ));
+        }
+
+        for other in ["0", "9"] {
+            assert!(
+                app.highlight_shortcut(&Key::Character(other.into()), alt)
+                    .is_none()
+            );
+        }
+        assert!(
+            app.highlight_shortcut(&Key::Character("1".into()), keyboard::Modifiers::COMMAND)
+                .is_none()
+        );
+        assert!(
+            app.highlight_shortcut(
+                &Key::Character("1".into()),
+                alt | keyboard::Modifiers::SHIFT
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn undoing_a_highlight_restores_the_previous_highlights() {
+        let root =
+            std::env::temp_dir().join(format!("folio-highlight-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("source.pdf");
+        std::fs::copy(fixture_path(), &path).unwrap();
+        let stores = root.join("stores");
+
+        let (mut app, _) = App::boot(Options {
+            file: Some(path),
+            select_all: true,
+            sidebar: Some("hidden".into()),
+            ..Options::default()
+        });
+        settle(&mut app, |app| app.document().is_some());
+        let store = highlights::Store::load_at(stores.clone(), app.document().unwrap()).unwrap();
+        app.viewer.set_highlights(store.highlights().to_vec());
+        app.highlight_store = Some(store);
+        let saved = |app: &App| {
+            highlights::Store::load_at(stores.clone(), app.document().unwrap())
+                .unwrap()
+                .highlights()
+                .len()
+        };
+
+        assert!(app.can_highlight());
+        let _ = app.handle(Message::HighlightSelection);
+        settle(&mut app, |app| {
+            app.pending_highlight.is_none() && app.viewer.highlights().len() == 1
+        });
+        assert_eq!(saved(&app), 1);
+        assert!(app.can_undo_highlight());
+
+        // Ctrl+Z takes the new highlight away again.
+        let _ = app.handle(Message::Undo);
+        assert!(app.viewer.highlights().is_empty());
+        assert!(
+            app.highlight_store
+                .as_ref()
+                .unwrap()
+                .highlights()
+                .is_empty()
+        );
+        assert!(!app.can_undo_highlight());
+        assert_eq!(saved(&app), 0);
+
+        // Nothing left to undo, and no page edit to fall back on.
+        let _ = app.handle(Message::Undo);
+        assert!(app.viewer.highlights().is_empty());
+
+        // Add one back, clear it from a selection, and undo that.
+        app.viewer.select_all();
+        let _ = app.handle(Message::HighlightSelection);
+        settle(&mut app, |app| {
+            app.pending_highlight.is_none() && app.viewer.highlights().len() == 1
+        });
+        app.viewer.select_all();
+        let _ = app.handle(Message::RemoveHighlight);
+        assert!(app.viewer.highlights().is_empty());
+        assert_eq!(saved(&app), 0);
+        assert!(app.can_undo_highlight());
+
+        let _ = app.handle(Message::Undo);
+        assert_eq!(app.viewer.highlights().len(), 1);
+        assert_eq!(saved(&app), 1);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

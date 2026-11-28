@@ -227,7 +227,10 @@ fn file_capsule(app: &App) -> Element<'_, Message> {
             ToolbarControl::Undo,
             Icon::Undo,
             "撤销  Ctrl+Z",
-            (editable && app.edits.can_undo()).then_some(Message::Undo),
+            (editable
+                && (app.edits.can_undo()
+                    || (app.view_mode == ViewMode::Reader && app.can_undo_highlight())))
+            .then_some(Message::Undo),
             false,
         ),
         tool(
@@ -338,7 +341,7 @@ fn read_tools(app: &App) -> Element<'_, Message> {
                     app,
                     ToolbarControl::HighlightColor,
                     Icon::ChevronDown,
-                    "高亮颜色",
+                    "高亮颜色  Alt+1…8",
                     doc.is_some().then_some(Message::ToggleHighlightColor),
                     app.highlight_open,
                 ))

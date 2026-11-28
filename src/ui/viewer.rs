@@ -1308,6 +1308,15 @@ impl Viewer {
         let Some((from, to, granularity)) = self.selection() else {
             return self.highlights.clone();
         };
+        // Whole pages need no text to know the selection covers them.
+        let covers_page = |page: u32| {
+            let starts_here = page == from.page && from.x.is_infinite() && from.x < 0.0;
+            let ends_here = page == to.page && to.x.is_infinite() && to.x > 0.0;
+            page >= from.page
+                && page <= to.page
+                && (page > from.page || starts_here)
+                && (page < to.page || ends_here)
+        };
 
         self.highlights
             .iter()
@@ -1318,6 +1327,9 @@ impl Viewer {
                     .flat_map(|span| {
                         if span.page < from.page || span.page > to.page {
                             return vec![span.clone()];
+                        }
+                        if covers_page(span.page) {
+                            return Vec::new();
                         }
                         let Some(text) = self.texts.peek(&span.page) else {
                             return vec![span.clone()];
