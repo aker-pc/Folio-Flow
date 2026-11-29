@@ -55,6 +55,7 @@ icons! {
     Close => "x",
     Search => "search",
     Highlighter => "highlighter",
+    Legend => "list-tree",
     ChevronUp => "chevron-up",
     Organizer => "layout-grid",
     Undo => "undo-2",

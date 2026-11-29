@@ -12,6 +12,14 @@ use crate::preferences;
 
 const FORMAT_VERSION: u32 = 1;
 
+/// How many highlight colours there are.
+pub const COUNT: usize = 8;
+
+/// Names shown in the legend until the reader renames them.
+pub fn default_legend() -> [String; COUNT] {
+    std::array::from_fn(|index| (index + 1).to_string())
+}
+
 /// The wash a highlight is drawn in, kept with the record so it survives
 /// reopening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -29,7 +37,7 @@ pub enum Color {
 }
 
 impl Color {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; COUNT] = [
         Self::Yellow,
         Self::Green,
         Self::Blue,
@@ -312,7 +320,7 @@ mod tests {
             serde_json::from_str(r#"{"id":3,"spans":[]}"#).expect("legacy record");
         assert_eq!(legacy.id, 3);
         assert_eq!(legacy.color, Color::Yellow);
-        assert_eq!(Color::ALL.len(), 8);
+        assert_eq!(Color::ALL.len(), COUNT);
     }
 
     #[test]

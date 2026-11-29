@@ -204,6 +204,22 @@ fn view_at<'a>(app: &'a App, size: Size) -> Element<'a, Message> {
         );
     }
 
+    if app.legend_open
+        && !app.immersive
+        && app.view_mode == ViewMode::Reader
+        && app.viewer.document().is_some()
+    {
+        layers = layers.push(
+            container(legend(app))
+                .width(Fill)
+                .align_x(Center)
+                .padding(Padding {
+                    top: theme::EDGE + theme::CHROME_HEIGHT + 8.0,
+                    ..Padding::ZERO
+                }),
+        );
+    }
+
     let find_progress = app.motion.find.value.clamp(0.0, 1.0);
     if !app.immersive && (app.find.open || find_progress > 0.001) && app.viewer.document().is_some()
     {
@@ -380,11 +396,84 @@ fn highlight_palette(app: &App) -> Element<'_, Message> {
                 .size(theme::TEXT_SMALL)
                 .color(palette.muted),
             swatches,
+            button(
+                row![
+                    Icon::Legend.view(13.0, palette.text),
+                    text("标注图例").size(theme::TEXT_SMALL).color(palette.text),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .padding([4, 6])
+            .width(Fill)
+            .on_press(Message::ToggleLegend)
+            .style(move |_, status| theme::ghost_button(palette, status, false)),
         ]
         .spacing(8),
     )
     .padding(10)
     .style(move |_| theme::popover(palette))
+    .into()
+}
+
+fn legend(app: &App) -> Element<'_, Message> {
+    let palette = app.palette;
+    let mut rows = column![].spacing(6);
+    let mut index = 0;
+
+    for chunk in crate::highlights::Color::ALL.chunks(4) {
+        let mut items = row![].spacing(10);
+        for color in chunk {
+            items = items.push(legend_item(app, index, *color));
+            index += 1;
+        }
+        rows = rows.push(items);
+    }
+
+    let header = row![
+        text("标注图例").size(theme::TEXT_SMALL).color(palette.text),
+        text("Alt+1…8 标注 · Alt+~ 清除")
+            .size(theme::TEXT_SMALL)
+            .color(palette.muted),
+        space().width(Fill),
+        button(Icon::ChevronUp.view(13.0, palette.muted))
+            .padding(3)
+            .on_press(Message::ToggleLegend)
+            .style(move |_, status| theme::ghost_button(palette, status, false)),
+    ]
+    .spacing(10)
+    .align_y(Center);
+
+    container(column![header, rows].spacing(10))
+        .width(520)
+        .padding(12)
+        .style(move |_| theme::popover(palette))
+        .into()
+}
+
+fn legend_item(app: &App, index: usize, color: crate::highlights::Color) -> Element<'_, Message> {
+    let palette = app.palette;
+    let name = app.legend_names.get(index).map_or("", String::as_str);
+
+    row![
+        container(space().width(14).height(14)).style(move |_| container::Style {
+            background: Some(theme::highlight(color, true).into()),
+            border: iced::Border {
+                color: palette.border,
+                width: 1.0,
+                radius: border::radius(4.0),
+            },
+            ..container::Style::default()
+        }),
+        text_input(color.label(), name)
+            .on_input(move |value| Message::LegendName(index, value))
+            .size(theme::TEXT_SMALL)
+            .padding([3, 6])
+            .width(92)
+            .style(move |_, status| theme::input(palette, status)),
+    ]
+    .spacing(6)
+    .align_y(Center)
     .into()
 }
 

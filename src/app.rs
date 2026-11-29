@@ -17,6 +17,7 @@ use iced::{Element, Point, Rectangle, Size, Subscription, Task, Vector};
 use crate::engine::{self, DocInfo, Engine, JobKind, Target, print};
 use crate::highlights;
 use crate::motion::{Motion, Tween};
+use crate::preferences;
 use crate::trace;
 use crate::ui::order::{EditHistory, EditState, PageOrder};
 use crate::ui::theme::{self, Palette};
@@ -229,6 +230,8 @@ pub enum Message {
     ToggleMore,
     ToggleHighlightColor,
     SetHighlightColor(highlights::Color),
+    ToggleLegend,
+    LegendName(usize, String),
     Export,
     Print,
     PrintOwner(isize),
@@ -507,6 +510,8 @@ pub struct App {
     pub more_open: bool,
     pub highlight_open: bool,
     pub highlight_color: highlights::Color,
+    pub legend_open: bool,
+    pub legend_names: [String; highlights::COUNT],
     pub external_drop: file_drop::State,
     pub dialog: Option<dialog::State>,
     pub dialog_motion: Tween,
@@ -614,6 +619,8 @@ impl App {
             more_open: false,
             highlight_open: false,
             highlight_color: highlights::Color::default(),
+            legend_open: false,
+            legend_names: preferences::load_legend(),
             external_drop: file_drop::State::default(),
             dialog: None,
             dialog_motion: Tween::new(0.0),
@@ -2405,6 +2412,7 @@ impl App {
                     self.more_open = !self.more_open;
                     if self.more_open {
                         self.highlight_open = false;
+                        self.legend_open = false;
                     }
                 }
             }
@@ -2413,12 +2421,31 @@ impl App {
                     self.highlight_open = !self.highlight_open;
                     if self.highlight_open {
                         self.more_open = false;
+                        self.legend_open = false;
                     }
                 }
             }
             Message::SetHighlightColor(color) => {
                 self.highlight_color = color;
                 self.highlight_open = false;
+            }
+            Message::ToggleLegend => {
+                if self.document().is_some() {
+                    self.legend_open = !self.legend_open;
+                    if self.legend_open {
+                        self.more_open = false;
+                        self.highlight_open = false;
+                    }
+                }
+            }
+            Message::LegendName(index, name) => {
+                let Some(slot) = self.legend_names.get_mut(index) else {
+                    return Task::none();
+                };
+                if *slot != name {
+                    *slot = name;
+                    let _ = preferences::save_legend(&self.legend_names);
+                }
             }
             Message::Export => self.show_dialog(dialog::Kind::Export),
             Message::Print => {
@@ -2490,6 +2517,10 @@ impl App {
                 }
                 if self.highlight_open {
                     self.highlight_open = false;
+                    return Task::none();
+                }
+                if self.legend_open {
+                    self.legend_open = false;
                     return Task::none();
                 } else if self.find.open {
                     return self.close_find();
@@ -3133,6 +3164,15 @@ impl App {
         }
         if let Some(message) = self.highlight_shortcut(&key, modifiers) {
             return self.handle(message);
+        }
+        // While the legend is open its fields own plain typing; shortcuts
+        // above still reach the document.
+        if self.legend_open
+            && self.view_mode == ViewMode::Reader
+            && !modifiers.command()
+            && !modifiers.alt()
+        {
+            return Task::none();
         }
 
         if self.view_mode == ViewMode::Organizer {
@@ -4428,6 +4468,11 @@ mod tests {
                 .highlights()
                 .len()
         };
+
+        let _ = app.handle(Message::ToggleLegend);
+        assert!(app.legend_open);
+        let _ = app.handle(Message::ToggleLegend);
+        assert!(!app.legend_open);
 
         assert!(app.can_highlight());
         let _ = app.handle(Message::HighlightSelection);
