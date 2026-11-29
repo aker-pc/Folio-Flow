@@ -6,6 +6,8 @@ mod bench;
 mod engine;
 mod graphics;
 mod highlights;
+#[cfg(target_os = "macos")]
+mod macos;
 mod motion;
 mod preferences;
 mod trace;
@@ -86,6 +88,8 @@ fn main() -> iced::Result {
             "--scroll-test" => {
                 options.scroll_test = args.next().and_then(|value| value.parse().ok());
             }
+            #[cfg(target_os = "macos")]
+            _ if arg.starts_with("-psn_") => {}
             _ => options.file = Some(PathBuf::from(arg)),
         }
     }

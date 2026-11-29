@@ -26,3 +26,18 @@ fetch() {
 
 fetch pdfium-win-x64 x86_64-pc-windows-msvc bin/pdfium.dll
 fetch pdfium-linux-x64 x86_64-unknown-linux-gnu lib/libpdfium.so
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    case "$(uname -m)" in
+        arm64)
+            fetch pdfium-mac-arm64 aarch64-apple-darwin lib/libpdfium.dylib
+            ;;
+        x86_64)
+            fetch pdfium-mac-x64 x86_64-apple-darwin lib/libpdfium.dylib
+            ;;
+        *)
+            echo "error: unsupported macOS architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+fi

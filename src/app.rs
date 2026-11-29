@@ -558,6 +558,9 @@ struct ScrollTest {
 
 impl App {
     pub fn boot(options: Options) -> (Self, Task<Message>) {
+        #[cfg(target_os = "macos")]
+        crate::macos::install();
+
         // Events are queued here and taken in a batch; the stream only
         // carries the news that there are some. A burst of tiles is then one
         // update of the interface rather than one each.
@@ -713,6 +716,11 @@ impl App {
             iced::event::listen_with(escape),
             iced::event::listen_with(window_event),
         ];
+
+        #[cfg(target_os = "macos")]
+        subscriptions.push(
+            Subscription::run(crate::macos::open_documents).map(|path| Message::Open(Some(path))),
+        );
 
         if self.toast.is_some()
             || self.screenshot_countdown.is_some()
