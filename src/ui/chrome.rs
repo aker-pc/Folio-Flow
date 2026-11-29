@@ -349,7 +349,7 @@ fn read_tools(app: &App) -> Element<'_, Message> {
                     app,
                     ToolbarControl::RemoveHighlight,
                     Icon::Delete,
-                    "清除所选高亮  Delete",
+                    "清除所选高亮  Alt+~",
                     app.can_remove_highlight()
                         .then_some(Message::RemoveHighlight),
                     false,

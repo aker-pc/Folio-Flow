@@ -1059,16 +1059,25 @@ impl App {
         self.engine.highlight(id, from, to, granularity);
     }
 
-    /// `Alt` and a digit pick a colour and highlight the selection with it.
+    /// `Alt` plus a digit highlights with that colour, and `Alt` plus the
+    /// tilde key clears the highlight under the selection.
     fn highlight_shortcut(&self, key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
-        if !modifiers.alt() || modifiers.command() || modifiers.shift() {
+        if !modifiers.alt() || modifiers.command() {
             return None;
         }
 
         let Key::Character(text) = key else {
             return None;
         };
-        let number = text.chars().next()?.to_digit(10)?;
+        let first = text.chars().next()?;
+        if first == '~' || first == '`' {
+            return Some(Message::RemoveHighlight);
+        }
+        if modifiers.shift() {
+            return None;
+        }
+
+        let number = first.to_digit(10)?;
         let color = *highlights::Color::ALL.get(number.checked_sub(1)? as usize)?;
 
         Some(Message::HighlightWith(color))
@@ -3157,13 +3166,6 @@ impl App {
             Key::Character("0") if command => self.viewer.zoom_to(1.0, None),
             Key::Character("1") if command => self.viewer.set_fit(Fit::Width),
             Key::Character("2") if command => self.viewer.set_fit(Fit::Page),
-            Key::Named(Named::Delete)
-                if !self.find.open
-                    && (self.viewer.selection_covers_highlight()
-                        || self.viewer.active_highlight().is_some()) =>
-            {
-                return self.handle(Message::RemoveHighlight);
-            }
             Key::Named(Named::ArrowDown) => self.viewer.scroll_by(0.0, 56.0),
             Key::Named(Named::ArrowUp) => self.viewer.scroll_by(0.0, -56.0),
             Key::Named(Named::ArrowRight) => self.viewer.scroll_by(56.0, 0.0),
@@ -4370,6 +4372,23 @@ mod tests {
                     .is_none()
             );
         }
+        for tilde in ["~", "`"] {
+            assert!(matches!(
+                app.highlight_shortcut(&Key::Character(tilde.into()), alt),
+                Some(Message::RemoveHighlight)
+            ));
+        }
+        assert!(matches!(
+            app.highlight_shortcut(
+                &Key::Character("~".into()),
+                alt | keyboard::Modifiers::SHIFT
+            ),
+            Some(Message::RemoveHighlight)
+        ));
+        assert!(
+            app.highlight_shortcut(&Key::Character("~".into()), keyboard::Modifiers::COMMAND)
+                .is_none()
+        );
         assert!(
             app.highlight_shortcut(&Key::Character("1".into()), keyboard::Modifiers::COMMAND)
                 .is_none()
