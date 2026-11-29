@@ -432,7 +432,7 @@ fn legend(app: &App) -> Element<'_, Message> {
 
     let header = row![
         text("标注图例").size(theme::TEXT_SMALL).color(palette.text),
-        text("Alt+1…8 标注 · Alt+~ 清除")
+        text("Alt+1…8 标注 · Alt+~ 清除 · Ctrl+X 复制带名称")
             .size(theme::TEXT_SMALL)
             .color(palette.muted),
         space().width(Fill),

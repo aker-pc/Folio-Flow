@@ -1066,6 +1066,39 @@ impl App {
         self.engine.highlight(id, from, to, granularity);
     }
 
+    /// Copies the selection with each highlighted run prefixed by its legend
+    /// name, e.g. `[主语]我[2]是`.
+    fn copy_with_legend(&mut self) {
+        let Some((from, to, granularity)) = self.viewer.selection() else {
+            return;
+        };
+
+        let mut annotations = Vec::new();
+        for highlight in self.viewer.highlights() {
+            let index = highlight.color.index();
+            let label = self
+                .legend_names
+                .get(index)
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| (index + 1).to_string(), str::to_owned);
+
+            for span in &highlight.spans {
+                if !span.range.is_empty() {
+                    annotations.push(engine::CopyAnnotation {
+                        page: span.page,
+                        start: span.range.start,
+                        end: span.range.end,
+                        label: label.clone(),
+                    });
+                }
+            }
+        }
+
+        self.engine
+            .copy_annotated(from, to, granularity, annotations);
+    }
+
     /// `Alt` plus a digit highlights with that colour, and `Alt` plus the
     /// tilde key clears the highlight under the selection.
     fn highlight_shortcut(&self, key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
@@ -3200,6 +3233,7 @@ impl App {
                     self.engine.copy(from, to, granularity);
                 }
             }
+            Key::Character("x") if command => self.copy_with_legend(),
             Key::Character("a") if command => self.viewer.select_all(),
             Key::Character("=" | "+") if command => self.viewer.zoom_step(1),
             Key::Character("-") if command => self.viewer.zoom_step(-1),

@@ -222,11 +222,20 @@ pub(crate) struct Open {
     pub plan: Option<Plan>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+pub(crate) struct CopyAnnotation {
+    pub page: u32,
+    pub start: u32,
+    pub end: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct CopyRequest {
     pub from: Anchor,
     pub to: Anchor,
     pub granularity: Granularity,
+    pub annotations: Vec<CopyAnnotation>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -377,11 +386,24 @@ impl Engine {
     /// Extracts the text between two anchors (in document order); answers
     /// with [`Event::Copied`].
     pub fn copy(&self, from: Anchor, to: Anchor, granularity: Granularity) {
+        self.copy_annotated(from, to, granularity, Vec::new());
+    }
+
+    /// Like [`Self::copy`], but prefixes each annotated run with its label,
+    /// such as `[主语]`.
+    pub fn copy_annotated(
+        &self,
+        from: Anchor,
+        to: Anchor,
+        granularity: Granularity,
+        annotations: Vec<CopyAnnotation>,
+    ) {
         self.with_queue(|queue| {
             queue.copy = Some(CopyRequest {
                 from,
                 to,
                 granularity,
+                annotations,
             });
         });
     }
@@ -1222,6 +1244,69 @@ pub(crate) mod tests {
             "{copied:?}"
         );
         assert!(!copied.contains("Introduction"), "{copied:?}");
+    }
+
+    #[test]
+    fn copies_a_selection_with_legend_names() {
+        let fixture = open_fixture();
+
+        fixture.want(Wanted {
+            texts: vec![0],
+            ..Wanted::default()
+        });
+
+        let text = fixture.wait(|event| match event {
+            Event::Text { page: 0, text, .. } => Some(text),
+            _ => None,
+        });
+
+        let line = text
+            .lines
+            .iter()
+            .find(|line| {
+                text.text(line.glyphs.clone())
+                    .starts_with("The second paragraph")
+            })
+            .expect("line exists");
+
+        let from = Anchor {
+            page: 0,
+            x: line.rect.x0 - 1.0,
+            y: line.rect.center_y(),
+        };
+        let to = Anchor::end_of(1);
+        let range = text::selected_range(&text, 0, &from, &to, Granularity::Char);
+        let first = text.text(range.start..range.start + 5);
+
+        fixture.engine.copy_annotated(
+            from,
+            to,
+            Granularity::Char,
+            vec![
+                CopyAnnotation {
+                    page: 0,
+                    start: range.start,
+                    end: range.start + 5,
+                    label: "主语".into(),
+                },
+                CopyAnnotation {
+                    page: 0,
+                    start: range.start + 5,
+                    end: range.start + 10,
+                    label: "2".into(),
+                },
+            ],
+        );
+
+        let copied = fixture.wait(|event| match event {
+            Event::Copied(text) => Some(text),
+            _ => None,
+        });
+
+        assert!(
+            copied.starts_with(&format!("[主语]{first}[2]")),
+            "{copied:?}"
+        );
     }
 
     /// Runs a search to its end, returning the matches in arrival order.

@@ -48,6 +48,20 @@ impl Color {
         Self::Red,
     ];
 
+    /// Position in [`Color::ALL`], used to look up the legend name.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Yellow => 0,
+            Self::Green => 1,
+            Self::Blue => 2,
+            Self::Pink => 3,
+            Self::Orange => 4,
+            Self::Purple => 5,
+            Self::Teal => 6,
+            Self::Red => 7,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Yellow => "黄色",
@@ -321,6 +335,9 @@ mod tests {
         assert_eq!(legacy.id, 3);
         assert_eq!(legacy.color, Color::Yellow);
         assert_eq!(Color::ALL.len(), COUNT);
+        for (index, color) in Color::ALL.into_iter().enumerate() {
+            assert_eq!(color.index(), index, "{color:?}");
+        }
     }
 
     #[test]

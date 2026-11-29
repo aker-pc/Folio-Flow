@@ -12,9 +12,10 @@ use crate::trace;
 use super::table::Rule;
 use super::text::{self, Glyph, LINK_LIMIT, Rect, URI_LIMIT};
 use super::{
-    Bitmap, CopyRequest, DocInfo, EditRequest, Event, HighlightRequest, ImportRequest, Job,
-    JobKind, Link, MATCH_LIMIT, Match, Open, OutlineItem, PageSize, PageText, SearchRequest,
-    Shared, THUMBNAIL_WIDTH, TILE, Target, TileKey, Wanted, markdown, page_pixels, print, raster,
+    Bitmap, CopyAnnotation, CopyRequest, DocInfo, EditRequest, Event, HighlightRequest,
+    ImportRequest, Job, JobKind, Link, MATCH_LIMIT, Match, Open, OutlineItem, PageSize, PageText,
+    SearchRequest, Shared, THUMBNAIL_WIDTH, TILE, Target, TileKey, Wanted, markdown, page_pixels,
+    print, raster,
 };
 
 type Emit = Box<dyn Fn(Event) + Send>;
@@ -1174,11 +1175,9 @@ impl<'p> Session<'_, 'p> {
             return;
         };
 
-        let CopyRequest {
-            from,
-            to,
-            granularity,
-        } = copy.request;
+        let from = copy.request.from;
+        let to = copy.request.to;
+        let granularity = copy.request.granularity;
         let last = (self.info.pages.len() as u32).saturating_sub(1);
 
         if copy.page > to.page.min(last) || self.info.pages.is_empty() {
@@ -1195,7 +1194,11 @@ impl<'p> Session<'_, 'p> {
             .flatten()
         {
             let range = text::selected_range(&text, page, &from, &to, granularity);
-            let piece = text.text(range);
+            let piece = if copy.request.annotations.is_empty() {
+                text.text(range)
+            } else {
+                Self::annotated_piece(&text, page, range, &copy.request.annotations)
+            };
 
             if !copy.out.is_empty() && !copy.out.ends_with('\n') && !piece.is_empty() {
                 copy.out.push('\n');
@@ -1205,6 +1208,40 @@ impl<'p> Session<'_, 'p> {
 
         copy.page += 1;
         self.copy = Some(copy);
+    }
+
+    /// Selected text with `[label]` inserted whenever an annotated run starts.
+    fn annotated_piece(
+        text: &PageText,
+        page: u32,
+        range: std::ops::Range<u32>,
+        annotations: &[CopyAnnotation],
+    ) -> String {
+        let mut piece = String::new();
+        let mut active: Option<&str> = None;
+
+        for index in range {
+            let label = annotations
+                .iter()
+                .rev()
+                .find(|annotation| {
+                    annotation.page == page && annotation.start <= index && index < annotation.end
+                })
+                .map(|annotation| annotation.label.as_str());
+
+            if label != active {
+                if let Some(label) = label {
+                    piece.push('[');
+                    piece.push_str(label);
+                    piece.push(']');
+                }
+                active = label;
+            }
+
+            piece.push_str(&text.text(index..index + 1));
+        }
+
+        piece
     }
 
     /// Resolves one page of a highlight, keeping the operation atomic to the UI.
